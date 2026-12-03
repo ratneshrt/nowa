@@ -16,6 +16,14 @@ import {
   updatePostContent,
   updatePostContentByUid,
 } from "../db/db-ops";
+import {
+  LocationError,
+  current as currentLocation,
+  forget as forgetLocation,
+  rename as renameLocation,
+  setFromCoords,
+  setFromQuery,
+} from "../location/location";
 import { toDataUrl } from "../moments/image";
 import {
   MomentDeps,
@@ -39,7 +47,7 @@ function parseAllowedUsernames(raw: string): AllowedUserMap {
   return map;
 }
 
-const KNOWN_COMMANDS = new Set(["delete", "which", "last", "restore", "trash", "stats"]);
+const KNOWN_COMMANDS = new Set(["delete", "which", "last", "restore", "trash", "stats", "loc"]);
 
 type ReferenceableMessage = {
   message_id: number;
@@ -200,11 +208,53 @@ async function findRepliedMoment(target: ReferenceableMessage) {
   return uid ? getMomentByUid(uid) : null;
 }
 
+// Lets the bot tell the site to re-render /now after a location change.
+export type SiteDeps = { refreshNow: () => Promise<void> };
+
+const LOC_HELP = [
+  "/loc <place>  set where I am (/loc banaras, /loc paris, texas)",
+  "/loc name <name>  rename it on the site",
+  "/loc delete  remove it",
+  "/loc  show it",
+  "or share a location from 📎",
+].join("\n");
+
+// /loc: set, rename, delete or show where I am on the /now map.
+async function locationCommand(arg: string | null, site?: SiteDeps): Promise<string> {
+  try {
+    if (!arg) {
+      const cur = await currentLocation();
+      return cur ? `${cur.label} | ${cur.place} · ${cur.timezone}` : `no location set\n\n${LOC_HELP}`;
+    }
+    const [verb, ...rest] = arg.split(/\s+/);
+    const word = verb.toLowerCase();
+    if (word === "help") return LOC_HELP;
+    if (word === "delete" || word === "rm" || word === "clear") {
+      const n = await forgetLocation();
+      await site?.refreshNow();
+      return n ? "location deleted | the map shows just the visitor now" : "no location to delete";
+    }
+    if (word === "name" || word === "rename") {
+      const loc = await renameLocation(rest.join(" "));
+      await site?.refreshNow();
+      return `${loc.label} | renamed · ${loc.place}`;
+    }
+    const { location, others } = await setFromQuery(arg, "tg");
+    await site?.refreshNow();
+    const alt = others.length ? `\nnot it? try ${others.map((o) => `"/loc ${o.place}"`).join(" or ")}` : "";
+    return `${location.label} | ${location.place} · ${location.timezone}${alt}`;
+  } catch (error) {
+    if (error instanceof LocationError) return `error | ${error.message}`;
+    throw error;
+  }
+}
+
 function attachMessageHandlers(
   bot: Telegraf,
   allowedUsers: AllowedUserMap,
   botToken: string,
-  moments?: MomentDeps
+  moments?: MomentDeps,
+  site?: SiteDeps
 ): void {
   bot.on("message", async (ctx) => {
     if (!isUserAllowed(ctx, allowedUsers)) {
@@ -269,6 +319,15 @@ function attachMessageHandlers(
         return;
       }
 
+      if ("location" in incomingMessage && incomingMessage.location) {
+        const { latitude, longitude } = incomingMessage.location;
+        const loc = await setFromCoords(latitude, longitude, "tg");
+        await site?.refreshNow();
+        response = `${loc.label} | ${loc.place} · ${loc.timezone}\nrename it with /loc name <name>`;
+        await sendMessage(ctx, chatId, incomingMessage.message_id, response);
+        return;
+      }
+
       if (isCommandMessage(ctx)) {
         const commandName = parseCommandName(ctx);
         const commandArg = parseCommandArg(ctx);
@@ -326,6 +385,12 @@ function attachMessageHandlers(
           } else {
             response = formatPostMessage(post.content, post.createdAt, post.uid);
           }
+          await sendMessage(ctx, chatId, incomingMessage.message_id, response);
+          return;
+        }
+
+        if (commandName === "loc") {
+          response = await locationCommand(commandArg, site);
           await sendMessage(ctx, chatId, incomingMessage.message_id, response);
           return;
         }
@@ -491,11 +556,12 @@ function attachMessageHandlers(
 export function createBot(
   token: string,
   allowedUsernamesStr: string,
-  moments?: MomentDeps
+  moments?: MomentDeps,
+  site?: SiteDeps
 ): Telegraf {
   const allowedUsers = parseAllowedUsernames(allowedUsernamesStr);
   const bot = new Telegraf(token);
-  attachMessageHandlers(bot, allowedUsers, token, moments);
+  attachMessageHandlers(bot, allowedUsers, token, moments, site);
   return bot;
 }
 

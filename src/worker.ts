@@ -1,30 +1,46 @@
 import { Hono } from "hono";
 import { nanoid } from "nanoid";
-import { createBot } from "./bot/bot-core";
+import { createBot, SiteDeps } from "./bot/bot-core";
 import {
   getAllEditsByUid,
   getAllPostsPaginated,
   getDeletedPostsPaginated,
   getLastPosts,
-  getLatestMoments,
   getMomentByUid,
+  getMomentsPage,
+  getNewestMomentIds,
+  getPublicMoments,
   getPostByUid,
   getPostTotals,
   initDb,
   insertNewPost,
   restorePost,
+  setMomentFlags,
   softDeletePostByUid,
   updateMomentCaption,
   updatePostContentByUid,
 } from "./db/db-ops";
 import {
+  LocationError,
+  current as currentLocation,
+  forget as forgetLocation,
+  rename as renameLocation,
+  search as searchPlace,
+  setFromCoords,
+  setFromPlace,
+  setFromQuery,
+} from "./location/location";
+import {
   MomentBucket,
   MomentDeps,
+  DEFAULT_PUBLIC_DAYS,
+  MOMENTS_ON_HOME,
   MomentError,
   createMoment,
   normaliseCaption,
-  purgeMoments,
+  publicCutoff,
   removeMoment,
+  toArchiveMoment,
   toPublicMoment,
 } from "./moments/moments";
 
@@ -36,8 +52,12 @@ type Env = {
   WEBHOOK_SECRET: string;
   MOMENTS: MomentBucket;
   SITE_URL?: string;
-  MOMENTS_RETENTION_DAYS?: string;
+  MOMENTS_PUBLIC_DAYS?: string;
 };
+
+function publicDays(env: Env): number {
+  return parseInt(env.MOMENTS_PUBLIC_DAYS ?? "", 10) || DEFAULT_PUBLIC_DAYS;
+}
 
 function momentDeps(env: Env): MomentDeps {
   return {
@@ -59,6 +79,25 @@ function momentDeps(env: Env): MomentDeps {
         await Promise.all([fetch(env.SITE_URL, warm), fetch(`${env.SITE_URL}/moments`, warm)]);
       } catch (error) {
         console.error("Failed to notify site of moment change:", error);
+      }
+    },
+  };
+}
+
+// After a /loc change: drop the site's cached location and warm /now.
+function siteDeps(env: Env): SiteDeps {
+  return {
+    refreshNow: async () => {
+      if (!env.SITE_URL) return;
+      try {
+        await fetch(`${env.SITE_URL}/api/revalidate`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${env.API_TOKEN}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ tag: "location" }),
+        });
+        await fetch(`${env.SITE_URL}/now`, { headers: { "User-Agent": "nowa-warmup" } });
+      } catch (error) {
+        console.error("Failed to notify site of location change:", error);
       }
     },
   };
@@ -93,10 +132,78 @@ app.post("/webhook", async (c) => {
   if (!secret || secret !== c.env.WEBHOOK_SECRET) {
     return c.json({ error: "forbidden" }, 403);
   }
-  const bot = createBot(c.env.BOT_TOKEN, c.env.ALLOWED_USERNAMES, momentDeps(c.env));
+  const bot = createBot(c.env.BOT_TOKEN, c.env.ALLOWED_USERNAMES, momentDeps(c.env), siteDeps(c.env));
   const update = await c.req.json();
   await bot.handleUpdate(update);
   return c.json({ ok: true });
+});
+
+// ── Location: where I am, for the /now map ─────────────
+// The bot, the CLI and the studio all use these.
+
+type Origin = "tg" | "cli" | "web";
+const originOf = (v: unknown): Origin => (v === "tg" || v === "web" ? v : "cli");
+
+function locationError(c: { json: (b: unknown, s: 400 | 500) => Response }, error: unknown) {
+  if (error instanceof LocationError) return c.json({ error: error.message }, 400);
+  console.error("location:", error);
+  return c.json({ error: "location lookup failed, try again" }, 500);
+}
+
+// GET /location → { location } or { location: null }
+app.get("/location", async (c) => {
+  return c.json({ location: await currentLocation() });
+});
+
+// GET /location/search?q= → up to 3 matches, nothing saved
+app.get("/location/search", async (c) => {
+  const q = (c.req.query("q") ?? "").trim();
+  if (q.length < 2) return c.json({ results: [] });
+  try {
+    return c.json({ results: await searchPlace(q) });
+  } catch (error) {
+    return locationError(c, error);
+  }
+});
+
+// PUT /location — set it. One of:
+//   { query: "banaras" }                       best match for the text
+//   { lat, lon }                               a pin, reverse geocoded
+//   { place, lat, lon, timezone }              a result picked from /location/search
+// plus optional { label, origin }.
+app.put("/location", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  const origin = originOf(body.origin);
+  const label = typeof body.label === "string" && body.label.trim() ? body.label : undefined;
+  try {
+    let location;
+    if (typeof body.query === "string") location = (await setFromQuery(body.query, origin, label)).location;
+    else if (typeof body.place === "string") location = await setFromPlace(body as Record<string, never>, origin, label);
+    else location = await setFromCoords(Number(body.lat), Number(body.lon), origin, label);
+    await siteDeps(c.env).refreshNow();
+    return c.json({ location });
+  } catch (error) {
+    return locationError(c, error);
+  }
+});
+
+// PATCH /location { label } — rename without moving
+app.patch("/location", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { label?: unknown };
+  try {
+    const location = await renameLocation(typeof body.label === "string" ? body.label : "");
+    await siteDeps(c.env).refreshNow();
+    return c.json({ location });
+  } catch (error) {
+    return locationError(c, error);
+  }
+});
+
+// DELETE /location — forget it, history included
+app.delete("/location", async (c) => {
+  const deleted = await forgetLocation();
+  await siteDeps(c.env).refreshNow();
+  return c.json({ deleted });
 });
 
 // GET /posts
@@ -201,11 +308,39 @@ app.post("/posts/:uid/restore", async (c) => {
   return c.json(post);
 });
 
-// GET /moments — newest visible moments for the portfolio home page
+// GET /moments — what the site shows: newest 4, last MOMENTS_PUBLIC_DAYS, pinned
 app.get("/moments", async (c) => {
   const n = parseInt(c.req.query("n") ?? "4", 10) || 4;
-  const rows = await getLatestMoments(n);
+  const rows = await getPublicMoments(n, MOMENTS_ON_HOME, publicCutoff(publicDays(c.env)));
   return c.json({ moments: rows.map(toPublicMoment) });
+});
+
+// GET /moments/archive — every moment, newest first. ?limit= (max 60), ?cursor=,
+// ?removed=1 to include ones whose image is gone
+app.get("/moments/archive", async (c) => {
+  const limit = Math.min(Math.max(1, parseInt(c.req.query("limit") ?? "24", 10) || 24), 60);
+  const raw = c.req.query("cursor");
+  let cursor: { createdAt: Date; id: number } | undefined;
+  if (raw) {
+    const [at, id] = raw.split("_");
+    const createdAt = new Date(at);
+    if (Number.isNaN(createdAt.getTime()) || !Number(id)) {
+      return c.json({ error: "bad cursor" }, 400);
+    }
+    cursor = { createdAt, id: Number(id) };
+  }
+
+  const [rows, newest] = await Promise.all([
+    getMomentsPage(limit, cursor, c.req.query("removed") === "1"),
+    getNewestMomentIds(MOMENTS_ON_HOME),
+  ]);
+  const page = rows.slice(0, limit);
+  const last = page[page.length - 1];
+  const cutoff = publicCutoff(publicDays(c.env));
+  return c.json({
+    moments: page.map((r) => toArchiveMoment(r, cutoff, new Set(newest))),
+    nextCursor: rows.length > limit && last ? `${last.createdAt.toISOString()}_${last.id}` : null,
+  });
 });
 
 // POST /moments — multipart: file, caption?, lqip?, origin?
@@ -233,15 +368,26 @@ app.post("/moments", async (c) => {
   }
 });
 
-// PATCH /moments/:uid — { caption } (empty string clears it)
+// PATCH /moments/:uid — { caption?, featured?, pinned? } (empty caption clears it)
+// featured: show an archived moment on the site again. pinned: top of /moments.
 app.patch("/moments/:uid", async (c) => {
   const body = await c.req.json().catch(() => null);
-  if (!body || !("caption" in body)) return c.json({ error: "caption is required" }, 400);
+  const hasCaption = !!body && "caption" in body;
+  const flags: { featured?: boolean; pinned?: boolean } = {};
+  if (typeof body?.featured === "boolean") flags.featured = body.featured;
+  if (typeof body?.pinned === "boolean") flags.pinned = body.pinned;
+  const hasFlags = Object.keys(flags).length > 0;
+  if (!hasCaption && !hasFlags) {
+    return c.json({ error: "caption, featured or pinned is required" }, 400);
+  }
+  const uid = c.req.param("uid");
   try {
-    const row = await updateMomentCaption(c.req.param("uid"), normaliseCaption(body.caption));
+    let row = hasCaption ? await updateMomentCaption(uid, normaliseCaption(body.caption)) : null;
+    if (hasFlags) row = await setMomentFlags(uid, flags);
     if (!row) return c.json({ error: "moment not found" }, 404);
     c.executionCtx.waitUntil(momentDeps(c.env).notifySite());
-    return c.json(toPublicMoment(row));
+    const newest = await getNewestMomentIds(MOMENTS_ON_HOME);
+    return c.json(toArchiveMoment(row, publicCutoff(publicDays(c.env)), new Set(newest)));
   } catch (error) {
     if (error instanceof MomentError) return c.json({ error: error.message }, 400);
     throw error;
@@ -262,14 +408,9 @@ type ExecutionContext = { waitUntil(promise: Promise<unknown>): void };
 
 export default {
   fetch: app.fetch,
-  // Daily cron (see wrangler.toml): frees R2 space for rotated-off moments.
+  // Daily cron (see wrangler.toml): moments older than MOMENTS_PUBLIC_DAYS drop
+  // off the site, so refresh it. Nothing is deleted from R2.
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
-    initDb(env.DATABASE_URL);
-    const days = parseInt(env.MOMENTS_RETENTION_DAYS ?? "30", 10) || 30;
-    ctx.waitUntil(
-      purgeMoments(momentDeps(env), days).then((n) =>
-        console.log(`moments purge: removed ${n} object(s) older than ${days}d`)
-      )
-    );
+    ctx.waitUntil(momentDeps(env).notifySite());
   },
 };

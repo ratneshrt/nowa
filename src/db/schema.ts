@@ -1,6 +1,7 @@
 import {
   bigserial,
   bigint,
+  doublePrecision,
   boolean,
   integer,
   pgEnum,
@@ -58,9 +59,11 @@ export const postVersionsRelations = relations(postVersions, ({ one }) => ({
   }),
 }));
 
-// Photo "moments" shown on the portfolio home page. The image itself lives in
-// R2 under `r2Key`; `purgedAt` is set once that object has been removed by the
-// retention cron (the row is kept so history/timestamps survive).
+// Photo "moments" shown on the portfolio. The image lives in R2 under `r2Key`
+// and is kept for good. The site shows recent ones plus any `featured` (brought
+// back from the archive) or `pinned` (sorted to the top of /moments) ones; the
+// rest stay in the archive, reachable from the studio. `purgedAt` marks rows
+// whose image was removed (a manual delete, or the old retention cron).
 export const moments = pgTable("moments", {
   id: bigserial("id", { mode: "number" }).primaryKey(),
   uid: text("uid").notNull().unique(),
@@ -74,5 +77,22 @@ export const moments = pgTable("moments", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
   deleted: boolean("deleted").notNull().default(false),
+  featured: boolean("featured").notNull().default(false),
+  pinned: boolean("pinned").notNull().default(false),
   purgedAt: timestamp("purged_at", { withTimezone: true }),
+});
+
+// Where I am, for the map on /now. One row per change, newest wins, so the
+// history is kept until I delete it. `label` is what the site shows ("banaras");
+// `place` is what the geocoder resolved ("Varanasi, Uttar Pradesh, India").
+// Coordinates are the city's, rounded, never a precise position.
+export const locations = pgTable("locations", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  label: text("label").notNull(),
+  place: text("place").notNull(),
+  lat: doublePrecision("lat").notNull(),
+  lon: doublePrecision("lon").notNull(),
+  timezone: text("timezone").notNull(),
+  origin: originEnum("origin"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });

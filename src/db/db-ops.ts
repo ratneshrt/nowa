@@ -1,8 +1,8 @@
-import { and, desc, eq, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/neon-serverless";
 import { drizzle as drizzleHttp } from "drizzle-orm/neon-http";
 import { Pool, neonConfig, neon } from "@neondatabase/serverless";
-import { moments, postVersions, posts } from "./schema";
+import { locations, moments, postVersions, posts } from "./schema";
 
 // In Node.js (local dev), inject the ws package as the WebSocket implementation.
 // In CF Workers, globalThis.WebSocket is natively available so this block is skipped.
@@ -475,15 +475,82 @@ export async function insertMoment(
   return inserted ?? null;
 }
 
-export async function getLatestMoments(n: number): Promise<MomentRecord[]> {
+// A moment whose image is still in R2.
+const liveMoment = () => and(eq(moments.deleted, false), isNull(moments.purgedAt));
+
+// What the site shows: the newest `keep` (so the home desk is never empty),
+// anything posted since `since`, and anything featured or pinned. Newest first;
+// the /moments page moves pinned ones to the top itself.
+export async function getPublicMoments(
+  n: number,
+  keep: number,
+  since: Date
+): Promise<MomentRecord[]> {
   const db = getDb();
   const count = Math.min(Math.max(1, n), 200);
+  const newest = db
+    .select({ id: moments.id })
+    .from(moments)
+    .where(liveMoment())
+    .orderBy(desc(moments.createdAt))
+    .limit(keep);
   return db
     .select()
     .from(moments)
-    .where(and(eq(moments.deleted, false), isNull(moments.purgedAt)))
+    .where(
+      and(
+        liveMoment(),
+        or(
+          gte(moments.createdAt, since),
+          eq(moments.featured, true),
+          eq(moments.pinned, true),
+          inArray(moments.id, newest)
+        )
+      )
+    )
     .orderBy(desc(moments.createdAt))
     .limit(count);
+}
+
+export async function getNewestMomentIds(keep: number): Promise<number[]> {
+  const db = getDb();
+  const rows = await db
+    .select({ id: moments.id })
+    .from(moments)
+    .where(liveMoment())
+    .orderBy(desc(moments.createdAt))
+    .limit(keep);
+  return rows.map((r) => r.id);
+}
+
+export type MomentCursor = { createdAt: Date; id: number };
+
+// Every moment that wasn't deleted, newest first, for the studio archive.
+// Ones whose image is gone are left out unless `includeRemoved`.
+// Fetches one extra row so the caller knows whether there is another page.
+export async function getMomentsPage(
+  limit: number,
+  cursor?: MomentCursor,
+  includeRemoved = false
+): Promise<MomentRecord[]> {
+  const db = getDb();
+  return db
+    .select()
+    .from(moments)
+    .where(
+      and(
+        eq(moments.deleted, false),
+        includeRemoved ? undefined : isNull(moments.purgedAt),
+        cursor
+          ? or(
+              lt(moments.createdAt, cursor.createdAt),
+              and(eq(moments.createdAt, cursor.createdAt), lt(moments.id, cursor.id))
+            )
+          : undefined
+      )
+    )
+    .orderBy(desc(moments.createdAt), desc(moments.id))
+    .limit(limit + 1);
 }
 
 export async function getMomentByUid(uid: string): Promise<MomentRecord | null> {
@@ -517,6 +584,19 @@ export async function updateMomentCaption(
   return updated ?? null;
 }
 
+export async function setMomentFlags(
+  uid: string,
+  flags: { featured?: boolean; pinned?: boolean }
+): Promise<MomentRecord | null> {
+  const db = getDb();
+  const [updated] = await db
+    .update(moments)
+    .set({ ...flags, updatedAt: new Date() })
+    .where(and(eq(moments.uid, uid), eq(moments.deleted, false)))
+    .returning();
+  return updated ?? null;
+}
+
 // Marks the moment deleted and purged in one go — the caller removes the R2
 // object, so there is nothing left to restore.
 export async function deleteMoment(uid: string): Promise<MomentRecord | null> {
@@ -530,37 +610,42 @@ export async function deleteMoment(uid: string): Promise<MomentRecord | null> {
   return deleted ?? null;
 }
 
-// Moments that have rotated off the home page (not in the newest `keep`) and
-// are older than `olderThan`, whose R2 object still exists.
-export async function getPurgeableMoments(
-  keep: number,
-  olderThan: Date
-): Promise<MomentRecord[]> {
-  const db = getDb();
-  const newest = db
-    .select({ id: moments.id })
-    .from(moments)
-    .where(eq(moments.deleted, false))
-    .orderBy(desc(moments.createdAt))
-    .limit(keep);
+// ── Location (for the /now map) ─────────────────────────
 
-  return db
-    .select()
-    .from(moments)
-    .where(
-      and(
-        isNull(moments.purgedAt),
-        lt(moments.createdAt, olderThan),
-        notInArray(moments.id, newest)
-      )
-    );
+export type LocationRecord = typeof locations.$inferSelect;
+export type Origin = "tg" | "cli" | "web";
+
+export async function insertLocation(input: {
+  label: string;
+  place: string;
+  lat: number;
+  lon: number;
+  timezone: string;
+  origin: Origin;
+}): Promise<LocationRecord> {
+  const db = getDb();
+  const [row] = await db.insert(locations).values(input).returning();
+  return row;
 }
 
-export async function markMomentsPurged(ids: number[]): Promise<void> {
-  if (ids.length === 0) return;
+export async function getCurrentLocation(): Promise<LocationRecord | null> {
   const db = getDb();
-  await db
-    .update(moments)
-    .set({ purgedAt: new Date() })
-    .where(inArray(moments.id, ids));
+  const [row] = await db.select().from(locations).orderBy(desc(locations.createdAt), desc(locations.id)).limit(1);
+  return row ?? null;
+}
+
+// Renames the current location without moving it.
+export async function renameLocation(label: string): Promise<LocationRecord | null> {
+  const current = await getCurrentLocation();
+  if (!current) return null;
+  const db = getDb();
+  const [row] = await db.update(locations).set({ label }).where(eq(locations.id, current.id)).returning();
+  return row ?? null;
+}
+
+// Forgets every location, history included. The map then shows only the visitor.
+export async function deleteLocations(): Promise<number> {
+  const db = getDb();
+  const rows = await db.delete(locations).returning({ id: locations.id });
+  return rows.length;
 }

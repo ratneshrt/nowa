@@ -208,6 +208,51 @@ async function cmdUnsnap(args: string[]) {
   console.log(`${uid} | moment deleted`);
 }
 
+type Loc = { label: string; place: string; timezone: string; lat: number; lon: number; origin?: string | null };
+
+function localTime(tz: string): string {
+  return new Date().toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: tz }).toLowerCase();
+}
+
+function showLoc(loc: Loc, note = "") {
+  console.log(`${loc.label} | ${loc.place} · ${loc.timezone} · ${localTime(loc.timezone)} there${note ? ` · ${note}` : ""}`);
+}
+
+// nowa loc                 show
+// nowa loc <place...>      set ("banaras", "paris, texas")
+// nowa loc find <place...> list matches, change nothing
+// nowa loc name <name...>  rename on the site
+// nowa loc delete          remove
+async function cmdLoc(args: string[]) {
+  const [verb, ...rest] = args;
+  const word = verb?.toLowerCase();
+  if (!word) {
+    const { location } = await api("GET", "/location");
+    if (location) showLoc(location);
+    else console.log("no location set. nowa loc <place>");
+    return;
+  }
+  if (word === "delete" || word === "rm" || word === "clear") {
+    const { deleted } = await api("DELETE", "/location");
+    console.log(deleted ? "location deleted" : "no location to delete");
+    return;
+  }
+  if (word === "name" || word === "rename") {
+    if (!rest.length) { console.error("Usage: nowa loc name <name>"); process.exit(1); }
+    const { location } = await api("PATCH", "/location", { label: rest.join(" ") });
+    showLoc(location, "renamed");
+    return;
+  }
+  if (word === "find" || word === "search") {
+    const { results } = await api("GET", `/location/search?q=${encodeURIComponent(rest.join(" "))}`);
+    if (!results.length) console.log("no matches");
+    for (const r of results as Loc[]) console.log(`${r.place} · ${r.timezone} (${r.lat}, ${r.lon})`);
+    return;
+  }
+  const { location } = await api("PUT", "/location", { query: args.join(" "), origin: "cli" });
+  showLoc(location);
+}
+
 function showHelp() {
   console.log(`nowa — post and manage now-entries from the terminal
 
@@ -225,6 +270,11 @@ Usage:
   nowa snap <img> [caption]  post a photo moment (jpeg/png/webp)
   nowa moments               list the moments on the home page
   nowa unsnap <uid>          delete a moment (removes the image)
+  nowa loc                   show where I am on the /now map
+  nowa loc <place>           set it (banaras, "paris, texas")
+  nowa loc find <place>      list matches without saving
+  nowa loc name <name>       rename it on the site
+  nowa loc delete            remove it
   nowa -h, --help            show this help
 
 Environment variables:
@@ -236,7 +286,8 @@ Examples:
   nowa last 3
   nowa edit abc123 updated content here
   nowa delete abc123
-  nowa snap ~/pics/sunset.jpg chai and a sunset`);
+  nowa snap ~/pics/sunset.jpg chai and a sunset
+  nowa loc banaras`);
 }
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -267,6 +318,8 @@ if (!cmd || cmd === "-h" || cmd === "--help") {
   cmdMoments();
 } else if (cmd === "unsnap") {
   cmdUnsnap(rest);
+} else if (cmd === "loc") {
+  cmdLoc(rest);
 } else {
   cmdPost([cmd, ...rest]);
 }

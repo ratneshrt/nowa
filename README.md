@@ -101,6 +101,11 @@ Only usernames listed in `ALLOWED_USERNAMES` can use the bot.
 | `/trash [n]` | Show the last `n` deleted posts (max 10) |
 | `/restore <uid>` | Bring a deleted post back |
 | `/stats` | Show post counts |
+| `/loc <place>` | Set where I am, for the map on /now. `/loc banaras` works; add a state or country if it picks the wrong one (`/loc paris, texas`) |
+| Share a location (📎 → Location) | Same, from the pin. Only the city is kept |
+| `/loc name <name>` | Rename it on the site without moving it |
+| `/loc delete` | Remove it. The map then shows only the visitor |
+| `/loc` | Show the current location |
 
 Send photos as a photo, not as a file. Files are rejected.
 
@@ -127,10 +132,23 @@ Every route needs `Authorization: Bearer <API_TOKEN>`, except `/webhook`, which 
 
 | Route | Body or query | Notes |
 |---|---|---|
-| `GET /moments` | `?n=` | Newest first, default 4, max 200 |
+| `GET /moments` | `?n=` | What the site shows (see below). Newest first, default 4, max 200 |
+| `GET /moments/archive` | `?limit=`, `?cursor=`, `?removed=1` | Every moment, newest first. Default 24, max 60. Pass the returned `nextCursor` for the next page. Ones whose image is gone are left out unless `removed=1` |
 | `POST /moments` | Multipart: `file`, `caption?`, `lqip?`, `origin?` | `lqip` is a small `data:image/...` blur placeholder |
-| `PATCH /moments/:uid` | `{ caption }` | An empty string clears the caption |
+| `PATCH /moments/:uid` | `{ caption?, featured?, pinned? }` | An empty caption clears it. `featured` puts an archived moment back on the site. `pinned` sorts it to the top of `/moments` and keeps it on the site |
 | `DELETE /moments/:uid` | | Also removes the image from R2 straight away |
+
+### Location
+
+| Route | Body or query | Notes |
+|---|---|---|
+| `GET /location` | | `{ location }`, or `{ location: null }` if none is set |
+| `GET /location/search` | `?q=` | Up to 3 matches. Saves nothing |
+| `PUT /location` | `{ query }`, `{ lat, lon }` or `{ place, lat, lon, timezone }`, plus `label?`, `origin?` | Set it from text, a pin, or a picked search result |
+| `PATCH /location` | `{ label }` | Rename without moving |
+| `DELETE /location` | | Forget it, history included |
+
+The bot (`/loc`), the CLI (`nowa loc`) and the site's studio all use these. Place names come from OpenStreetMap's Nominatim, which knows old and alternate names (banaras, benares and kashi all find Varanasi); the timezone comes from Open-Meteo. Coordinates are rounded to about a kilometre. Each change adds a row to `locations` and the newest wins. After every change the worker revalidates the site's `location` tag.
 
 ### Telegram
 
@@ -138,13 +156,12 @@ Every route needs `Authorization: Bearer <API_TOKEN>`, except `/webhook`, which 
 |---|---|
 | `POST /webhook` | Receives Telegram updates |
 
-## How moments rotate and get cleaned up
+## Which moments the site shows
 
 1. The home page shows the 4 newest moments. Posting a new one pushes the oldest off.
-2. A rotated-off moment stays on `/moments`.
-3. A daily job at 03:00 IST deletes the image from R2 once the moment is off the home page and older than `MOMENTS_RETENTION_DAYS` (default 30). It then disappears from `/moments`, while its database row stays.
-
-To keep photos longer, raise `MOMENTS_RETENTION_DAYS` in `wrangler.toml` and redeploy.
+2. `/moments` shows the 4 newest, everything from the last `MOMENTS_PUBLIC_DAYS` (default 30), and anything featured or pinned. Pinned ones come first.
+3. Older moments move to the archive. Their images stay in R2, and the studio can page through them and feature any one back onto the site.
+4. A daily job at 03:00 IST refreshes the site so moments past the window drop off. Nothing is deleted automatically; only a manual delete removes an image from R2.
 
 After a delete, Cloudflare's edge cache can keep serving the old image URL for a while, even though the site no longer links to it.
 
@@ -168,7 +185,7 @@ Set each one with `npx wrangler secret put <NAME>`:
 |---|---|---|
 | `MOMENTS` | R2 bucket `moments` | Image storage |
 | `SITE_URL` | `https://www.ratne.sh` | Site to refresh when moments change. Use the `www` address: `ratne.sh` redirects to it. |
-| `MOMENTS_RETENTION_DAYS` | `30` | See the cleanup section above |
+| `MOMENTS_PUBLIC_DAYS` | `30` | Days a moment stays on the site before moving to the archive |
 | `crons` | `30 21 * * *` | The daily cleanup, 03:00 IST |
 
 ### Cloudflare dashboard
@@ -207,10 +224,11 @@ pnpm worker:deploy
 
 ### Database migrations
 
-Migrations `0006` and `0007` aren't in drizzle's journal, so `pnpm db:migrate` skips them. Apply those with `psql`:
+Migrations from `0006` on aren't in drizzle's journal, so `pnpm db:migrate` skips them. Apply those with `psql`:
 
 ```bash
 psql "<neon-connection-string>" -f drizzle/0007_add_moments.sql
+psql "<neon-connection-string>" -f drizzle/0009_add_locations.sql
 ```
 
 ### If the bot stops replying
